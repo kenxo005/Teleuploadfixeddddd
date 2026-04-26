@@ -20,7 +20,6 @@ import {
 } from "./download";
 import { generateThumbnail, probeVideo } from "./videoMeta";
 import { extractDirectUrl, hasYtDlp } from "./extractor";
-import { splitFile } from "./splitFile";
 import { escapeHtml, formatProgress, throttle } from "./progress";
 import { JobController, isCancellation } from "./jobController";
 
@@ -34,7 +33,10 @@ const ABSOLUTE_MAX_BYTES = 16 * 1024 * 1024 * 1024;
 const URL_REGEX_GLOBAL = /(https?:\/\/[^\s<>"']+)/gi;
 const URL_REGEX_SINGLE = /https?:\/\/[^\s<>"']+/i;
 const PROGRESS_EDIT_INTERVAL_MS = 2500;
-const UPLOAD_WORKERS = 16; // gramjs documents this as the maximum stable value
+// gramjs documents 16 as the stable max; pushing higher risks FLOOD_WAIT.
+// 16 workers × 512KB parts = 8MB in flight per file. With Telegram's ~50ms
+// RTT this gives a theoretical ceiling around 160 MB/s.
+const UPLOAD_WORKERS = 16;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
 let aria2Available: boolean | null = null;
@@ -1045,6 +1047,21 @@ async function uploadSingle(
   }
   await uploadThrottle.flush();
 
+  // Upload succeeded — free disk immediately rather than waiting for the
+  // tempDir cleanup at the end of processUrl.
+  try {
+    await fsp.unlink(downloaded.filePath);
+  } catch (err) {
+    logger.warn({ err, filePath: downloaded.filePath }, "failed to unlink uploaded file");
+  }
+  if (thumbPath) {
+    try {
+      await fsp.unlink(thumbPath);
+    } catch {
+      // ignore
+    }
+  }
+
   const uploadElapsed = (Date.now() - uploadStartedAt) / 1000;
   const uploadSpeed = downloaded.size / Math.max(0.001, uploadElapsed);
 
@@ -1078,6 +1095,19 @@ async function uploadInParts(
 ): Promise<void> {
   const { controller } = meta;
   const partCount = Math.ceil(downloaded.size / MAX_PART_BYTES);
+
+  // Pre-compute part metadata (offsets, names) without touching disk yet.
+  const ext = path.extname(downloaded.fileName);
+  const stem = path.basename(downloaded.fileName, ext);
+  const pad = String(partCount).length;
+  const partsMeta = Array.from({ length: partCount }, (_, i) => {
+    const start = i * MAX_PART_BYTES;
+    const end = Math.min(start + MAX_PART_BYTES, downloaded.size);
+    const size = end - start;
+    const fileName = `${stem}.part${String(i + 1).padStart(pad, "0")}of${String(partCount).padStart(pad, "0")}${ext}`;
+    return { index: i + 1, total: partCount, start, end, size, fileName };
+  });
+
   await editStatus(
     [
       `✅ <b>Download complete</b>`,
@@ -1085,47 +1115,8 @@ async function uploadInParts(
       `Size: ${prettyBytes(downloaded.size)}`,
       `Avg: ${prettyBytes(meta.downloadSpeed)}/s in ${meta.downloadElapsed.toFixed(1)}s`,
       ``,
-      `📦 Splitting into ${partCount} parts (max ${prettyBytes(MAX_PART_BYTES)} each)...`,
-    ].join("\n"),
-  );
-
-  const splitStarted = Date.now();
-  const splitThrottle = throttle<{ written: number; total: number }>(
-    async (v) => {
-      const pct = v.total > 0 ? (v.written / v.total) * 100 : 0;
-      await editStatus(
-        [
-          `📦 <b>Splitting</b>`,
-          `<code>${escapeHtml(downloaded.fileName)}</code>`,
-          `${prettyBytes(v.written)} / ${prettyBytes(v.total)} (${pct.toFixed(1)}%)`,
-        ].join("\n"),
-      );
-    },
-    PROGRESS_EDIT_INTERVAL_MS,
-  );
-
-  const parts = await splitFile({
-    filePath: downloaded.filePath,
-    baseName: downloaded.fileName,
-    destDir: meta.tempDir,
-    chunkSize: MAX_PART_BYTES,
-    onProgress: (written, total) => splitThrottle.schedule({ written, total }),
-  });
-  await splitThrottle.flush();
-  controller.throwIfCancelled();
-
-  const splitElapsed = (Date.now() - splitStarted) / 1000;
-
-  // Free up disk: remove the original whole file before uploading parts
-  try {
-    await fsp.unlink(downloaded.filePath);
-  } catch {
-    // ignore
-  }
-
-  await editStatus(
-    [
-      `✅ Split complete (${parts.length} parts in ${splitElapsed.toFixed(1)}s)`,
+      `📦 Will upload as ${partCount} parts (≤ ${prettyBytes(MAX_PART_BYTES)} each)`,
+      `🧹 Each part is extracted, uploaded, then immediately deleted to save disk.`,
       `📤 Starting multi-part upload (${UPLOAD_WORKERS} workers per part)...`,
     ].join("\n"),
   );
@@ -1133,7 +1124,29 @@ async function uploadInParts(
   const uploadStartedAt = Date.now();
   let totalUploaded = 0;
 
-  for (const part of parts) {
+  for (const part of partsMeta) {
+    controller.throwIfCancelled();
+
+    // Step 1: extract this part from the original to a temp file.
+    const partPath = path.join(meta.tempDir, part.fileName);
+    const extractStarted = Date.now();
+    await editStatus(
+      [
+        `📦 <b>Preparing part ${part.index} / ${part.total}</b>`,
+        `<code>${escapeHtml(part.fileName)}</code>`,
+        `Slicing ${prettyBytes(part.size)} from source...`,
+      ].join("\n"),
+    );
+    await extractRange({
+      sourcePath: downloaded.filePath,
+      destPath: partPath,
+      start: part.start,
+      end: part.end,
+    });
+    controller.throwIfCancelled();
+    const extractElapsed = (Date.now() - extractStarted) / 1000;
+
+    // Step 2: upload the part.
     const partStarted = Date.now();
     const partThrottle = throttle<{ transferred: number; total: number }>(
       async (v) => {
@@ -1151,13 +1164,14 @@ async function uploadInParts(
             }),
             ``,
             `Total so far: ${prettyBytes(cumulative)} / ${prettyBytes(downloaded.size)}`,
+            `(slice took ${extractElapsed.toFixed(1)}s)`,
           ].join("\n"),
         );
       },
       PROGRESS_EDIT_INTERVAL_MS,
     );
 
-    const customFile = new CustomFile(part.fileName, part.size, part.filePath);
+    const customFile = new CustomFile(part.fileName, part.size, partPath);
     try {
       await client.sendFile(peer, {
         file: customFile,
@@ -1187,11 +1201,19 @@ async function uploadInParts(
 
     totalUploaded += part.size;
 
+    // Step 3: delete the part file immediately to free disk for the next slice.
     try {
-      await fsp.unlink(part.filePath);
-    } catch {
-      // ignore
+      await fsp.unlink(partPath);
+    } catch (err) {
+      logger.warn({ err, partPath }, "failed to unlink uploaded part");
     }
+  }
+
+  // All parts uploaded — now we can safely delete the original.
+  try {
+    await fsp.unlink(downloaded.filePath);
+  } catch (err) {
+    logger.warn({ err, filePath: downloaded.filePath }, "failed to unlink original");
   }
 
   const uploadElapsed = (Date.now() - uploadStartedAt) / 1000;
@@ -1201,13 +1223,33 @@ async function uploadInParts(
     [
       `✅ <b>Done!</b>`,
       `<code>${escapeHtml(downloaded.fileName)}</code>`,
-      `Total: ${prettyBytes(downloaded.size)} in ${parts.length} parts`,
+      `Total: ${prettyBytes(downloaded.size)} in ${partCount} parts`,
       ``,
       `⬇️ Download: ${prettyBytes(meta.downloadSpeed)}/s (${meta.downloadElapsed.toFixed(1)}s)`,
-      `📦 Split: ${splitElapsed.toFixed(1)}s`,
       `⬆️ Upload: ${prettyBytes(uploadSpeed)}/s (${uploadElapsed.toFixed(1)}s)`,
       ``,
       `💡 Re-join with: <code>cat ${escapeHtml(path.basename(downloaded.fileName, path.extname(downloaded.fileName)))}.part*</code>`,
     ].join("\n"),
   );
+}
+
+/**
+ * Stream-copy the byte range [start, end) from `sourcePath` to `destPath`.
+ * Uses createReadStream with explicit start/end so we never load the whole
+ * file into memory and never copy bytes outside the requested slice.
+ */
+async function extractRange(opts: {
+  sourcePath: string;
+  destPath: string;
+  start: number;
+  end: number; // exclusive
+}): Promise<void> {
+  const { createReadStream, createWriteStream } = await import("node:fs");
+  const { pipeline } = await import("node:stream/promises");
+  const reader = createReadStream(opts.sourcePath, {
+    start: opts.start,
+    end: opts.end - 1, // createReadStream's `end` is inclusive
+  });
+  const writer = createWriteStream(opts.destPath);
+  await pipeline(reader, writer);
 }
