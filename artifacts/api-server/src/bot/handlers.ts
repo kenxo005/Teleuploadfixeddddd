@@ -33,19 +33,27 @@ const ABSOLUTE_MAX_BYTES = 16 * 1024 * 1024 * 1024;
 const URL_REGEX_GLOBAL = /(https?:\/\/[^\s<>"']+)/gi;
 const URL_REGEX_SINGLE = /https?:\/\/[^\s<>"']+/i;
 const PROGRESS_EDIT_INTERVAL_MS = 2500;
-// gramjs documents 16 as the stable max; pushing higher risks FLOOD_WAIT.
-// 16 workers × 512KB parts = 8MB in flight per file. With Telegram's ~50ms
-// RTT this gives a theoretical ceiling around 160 MB/s per part.
-const UPLOAD_WORKERS = 16;
-// Number of parts uploaded simultaneously for big-file split jobs. Going from
-// 1 → 2 typically doubles aggregate throughput on multi-part uploads, and 2
-// uploaders × 16 workers = 32 in-flight connections, still under FLOOD_WAIT
-// thresholds for normal use. Configurable via UPLOAD_PART_CONCURRENCY.
+// MTProto protocol cap: each chunk must be ≤ 512KB (524288 bytes). gramjs
+// already uses 512KB for any file ≥ 750MB — this is the hard ceiling, not a
+// gramjs setting we can raise.
+//
+// To go faster we instead pump more 512KB chunks in parallel:
+//   workers × 512KB = "in flight per part"
+//   workers × 512KB × concurrency = "in flight per job"
+// gramjs documents 16 workers as stable. Many forks safely run 24–32 on
+// large files; above that you start hitting FLOOD_WAIT_X. Both knobs are
+// env-configurable so you can tune for your DC / network.
+const UPLOAD_WORKERS = (() => {
+  const raw = process.env["UPLOAD_WORKERS"];
+  const n = raw ? Number(raw) : 24;
+  if (!Number.isFinite(n) || n < 1) return 24;
+  return Math.min(64, Math.max(1, Math.floor(n))); // safety clamp 1..64
+})();
 const UPLOAD_PART_CONCURRENCY = (() => {
   const raw = process.env["UPLOAD_PART_CONCURRENCY"];
-  const n = raw ? Number(raw) : 2;
-  if (!Number.isFinite(n) || n < 1) return 2;
-  return Math.min(4, Math.max(1, Math.floor(n))); // safety clamp 1..4
+  const n = raw ? Number(raw) : 3;
+  if (!Number.isFinite(n) || n < 1) return 3;
+  return Math.min(6, Math.max(1, Math.floor(n))); // safety clamp 1..6
 })();
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
