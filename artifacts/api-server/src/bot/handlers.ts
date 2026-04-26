@@ -13,8 +13,10 @@ import filenamify from "filenamify";
 import { logger } from "../lib/logger";
 import {
   downloadFile,
+  downloadRange,
   hasAria2,
   probeUrl,
+  supportsRange,
   type DownloadResult,
   type ProbeResult,
 } from "./download";
@@ -846,6 +848,28 @@ async function processUrl(
       return;
     }
 
+    // STREAMING PIPELINE — for files larger than one slice (1.5 GB), we must
+    // never let the whole file land on disk (the container has a write quota
+    // around 6 GB). Download a slice → upload to Telegram → delete → repeat.
+    // Peak disk = 2 slices (~3 GB) thanks to look-ahead. Works up to 16 GB.
+    if (expectedSize > MAX_PART_BYTES) {
+      const rangeOk = await supportsRange(url);
+      if (rangeOk) {
+        await streamDownloadAndUploadInParts(client, peer, editStatus, {
+          url,
+          fileName,
+          totalSize: expectedSize,
+          tempDir,
+          controller,
+        });
+        return;
+      }
+      logger.warn(
+        { url, expectedSize },
+        "server does not support Range — falling back to whole-file download (may exceed disk quota)",
+      );
+    }
+
     const downloadStartedAt = Date.now();
     const downloadThrottle = throttle<{ transferred: number; total: number }>(
       async (v) => {
@@ -1266,6 +1290,216 @@ async function uploadInParts(
       `⬆️ Upload: ${prettyBytes(uploadSpeed)}/s (${uploadElapsed.toFixed(1)}s)`,
       ``,
       `💡 Re-join with: <code>cat ${escapeHtml(path.basename(downloaded.fileName, path.extname(downloaded.fileName)))}.part*</code>`,
+    ].join("\n"),
+  );
+}
+
+/**
+ * Streaming pipeline for files larger than one slice.
+ *
+ * Uses HTTP Range requests to fetch one slice (≤ MAX_PART_BYTES) at a time,
+ * uploads it to Telegram, deletes it, and moves to the next. With a 1-slice
+ * look-ahead the next download runs in parallel with the current upload, so
+ * the network is kept busy in both directions while peak disk usage stays
+ * around 2 slices (~3 GB).
+ *
+ * This bypasses the container's ~6 GB write quota that otherwise breaks any
+ * file > ~6 GB during the whole-file aria2 download.
+ */
+async function streamDownloadAndUploadInParts(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  editStatus: (html: string) => Promise<void>,
+  opts: {
+    url: string;
+    fileName: string;
+    totalSize: number;
+    tempDir: string;
+    controller: JobController;
+  },
+): Promise<void> {
+  const { url, fileName, totalSize, tempDir, controller } = opts;
+  const partCount = Math.ceil(totalSize / MAX_PART_BYTES);
+  const ext = path.extname(fileName);
+  const stem = path.basename(fileName, ext);
+  const pad = String(partCount).length;
+  const partsMeta = Array.from({ length: partCount }, (_, i) => {
+    const start = i * MAX_PART_BYTES;
+    const end = Math.min(start + MAX_PART_BYTES, totalSize);
+    const size = end - start;
+    const partFileName = `${stem}.part${String(i + 1).padStart(pad, "0")}of${String(partCount).padStart(pad, "0")}${ext}`;
+    return {
+      index: i + 1,
+      total: partCount,
+      start,
+      end,
+      size,
+      fileName: partFileName,
+    };
+  });
+
+  await editStatus(
+    [
+      `🔁 <b>Streaming pipeline</b>`,
+      `<code>${escapeHtml(fileName)}</code>`,
+      `Size: ${prettyBytes(totalSize)} → ${partCount} parts (≤ ${prettyBytes(MAX_PART_BYTES)} each)`,
+      ``,
+      `Each slice is downloaded → uploaded to Telegram → deleted before the`,
+      `next one starts. The whole file never lands on disk, so size is only`,
+      `limited by your network and Telegram's ${prettyBytes(ABSOLUTE_MAX_BYTES)} ceiling.`,
+      ``,
+      `📥 Fetching part 1/${partCount}...`,
+    ].join("\n"),
+  );
+
+  type Slice = (typeof partsMeta)[number];
+  type Ready = { part: Slice; partPath: string };
+  const overallStarted = Date.now();
+  let totalDownloaded = 0;
+  let totalUploaded = 0;
+  let completedParts = 0;
+  let currentDlBytes = 0;
+  let currentDlTotal = 0;
+
+  // Throttled status renderer — single source of truth for what the user sees.
+  let phase: "downloading" | "uploading" = "downloading";
+  let activePartIndex = 1;
+  let uploadBytes = 0;
+  let uploadTotal = 0;
+  const renderThrottle = throttle<void>(async () => {
+    const dlMb = totalDownloaded + currentDlBytes;
+    const upMb = totalUploaded + uploadBytes;
+    const elapsed = (Date.now() - overallStarted) / 1000;
+    const dlRate = dlMb / Math.max(0.001, elapsed);
+    const upRate = upMb / Math.max(0.001, elapsed);
+    const lines = [
+      `🔁 <b>Streaming part ${activePartIndex}/${partCount}</b>`,
+      `<code>${escapeHtml(fileName)}</code>`,
+      ``,
+      `📥 Total downloaded: ${prettyBytes(dlMb)} / ${prettyBytes(totalSize)} · avg ${prettyBytes(dlRate)}/s`,
+      `📤 Total uploaded: ${prettyBytes(upMb)} / ${prettyBytes(totalSize)} · avg ${prettyBytes(upRate)}/s`,
+      `✅ Parts done: ${completedParts}/${partCount}`,
+      ``,
+    ];
+    if (phase === "downloading" && currentDlTotal > 0) {
+      const pct = ((currentDlBytes / currentDlTotal) * 100).toFixed(1);
+      lines.push(
+        `⬇️ Current slice: ${prettyBytes(currentDlBytes)} / ${prettyBytes(currentDlTotal)} (${pct}%)`,
+      );
+    } else if (phase === "uploading" && uploadTotal > 0) {
+      const pct = ((uploadBytes / uploadTotal) * 100).toFixed(1);
+      lines.push(
+        `⬆️ Current slice: ${prettyBytes(uploadBytes)} / ${prettyBytes(uploadTotal)} (${pct}%)`,
+      );
+    }
+    await editStatus(lines.join("\n"));
+  }, PROGRESS_EDIT_INTERVAL_MS);
+
+  // Helper: download one slice. Returns when the file is fully on disk.
+  const startDownload = async (part: Slice): Promise<Ready> => {
+    const partPath = path.join(tempDir, part.fileName);
+    currentDlBytes = 0;
+    currentDlTotal = part.size;
+    phase = "downloading";
+    activePartIndex = part.index;
+    renderThrottle.schedule();
+    await downloadRange({
+      url,
+      destPath: partPath,
+      start: part.start,
+      end: part.end,
+      parallelism: 8,
+      controller,
+      onProgress: (transferred) => {
+        currentDlBytes = transferred;
+        renderThrottle.schedule();
+      },
+    });
+    totalDownloaded += part.size;
+    currentDlBytes = 0;
+    currentDlTotal = 0;
+    return { part, partPath };
+  };
+
+  // Kick off slice 1 download.
+  let nextDownload: Promise<Ready> | null = startDownload(partsMeta[0]!);
+
+  for (let i = 0; i < partsMeta.length; i++) {
+    controller.throwIfCancelled();
+    const ready = await nextDownload!;
+    nextDownload = null;
+
+    // Start downloading the NEXT slice in parallel with this slice's upload.
+    if (i + 1 < partsMeta.length) {
+      const nextPart = partsMeta[i + 1]!;
+      nextDownload = startDownload(nextPart).catch((err) => {
+        // Re-throw on consume to fail the whole job
+        throw err;
+      });
+    }
+
+    // Upload the ready slice.
+    const { part, partPath } = ready;
+    phase = "uploading";
+    activePartIndex = part.index;
+    uploadBytes = 0;
+    uploadTotal = part.size;
+    renderThrottle.schedule();
+
+    const customFile = new CustomFile(part.fileName, part.size, partPath);
+    try {
+      await client.sendFile(peer, {
+        file: customFile,
+        caption: `<code>${escapeHtml(part.fileName)}</code>\nPart ${part.index} / ${part.total} · ${prettyBytes(part.size)}`,
+        parseMode: "html",
+        forceDocument: true,
+        attributes: [
+          new Api.DocumentAttributeFilename({ fileName: part.fileName }),
+        ],
+        workers: UPLOAD_WORKERS,
+        progressCallback: ((progress: number) => {
+          if (controller.cancelled) {
+            throw new Error("__CANCELLED__");
+          }
+          uploadBytes = Math.round(progress * part.size);
+          renderThrottle.schedule();
+        }) as never,
+      });
+    } catch (err) {
+      try { await fsp.unlink(partPath); } catch { /* ignore */ }
+      if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
+        controller.cancel();
+        controller.throwIfCancelled();
+      }
+      throw err;
+    }
+
+    // Free this slice's disk immediately.
+    totalUploaded += part.size;
+    completedParts += 1;
+    uploadBytes = 0;
+    uploadTotal = 0;
+    try {
+      await fsp.unlink(partPath);
+    } catch (err) {
+      logger.warn({ err, partPath }, "failed to unlink uploaded streaming part");
+    }
+    renderThrottle.schedule();
+  }
+
+  await renderThrottle.flush();
+
+  const elapsed = (Date.now() - overallStarted) / 1000;
+  const avgRate = totalSize / Math.max(0.001, elapsed);
+  await editStatus(
+    [
+      `✅ <b>Done!</b>`,
+      `<code>${escapeHtml(fileName)}</code>`,
+      `Total: ${prettyBytes(totalSize)} in ${partCount} parts (streaming pipeline)`,
+      ``,
+      `⏱ Total time: ${elapsed.toFixed(1)}s · avg ${prettyBytes(avgRate)}/s end-to-end`,
+      ``,
+      `💡 Re-join with: <code>cat ${escapeHtml(stem)}.part*</code>`,
     ].join("\n"),
   );
 }

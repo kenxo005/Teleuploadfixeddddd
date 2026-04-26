@@ -497,6 +497,172 @@ export async function downloadWithGot(opts: {
 }
 
 /**
+ * Confirms whether a URL supports HTTP Range requests. Required for the
+ * range-streaming pipeline (download a slice → upload → delete). Most CDNs
+ * do; some live-stream / chunked-transfer endpoints do not.
+ */
+export async function supportsRange(url: string): Promise<boolean> {
+  try {
+    const res = await got(url, {
+      method: "GET",
+      followRedirect: true,
+      throwHttpErrors: false,
+      timeout: { request: 30_000 },
+      headers: { ...BROWSER_HEADERS, range: "bytes=0-0" },
+    });
+    return res.statusCode === 206;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Downloads a single byte range [start, end) of a remote file to destPath.
+ * Internally splits the range into sub-ranges and fetches them in parallel,
+ * writing each to its correct offset in the destination file. This gives
+ * aria2-like parallelism without needing aria2 to ever see the whole file.
+ *
+ * Critically, the destination file is exactly (end - start) bytes — we never
+ * touch disk for any byte outside this slice. That's what lets us stream
+ * 16 GB files through a 6 GB disk quota.
+ */
+export async function downloadRange(opts: {
+  url: string;
+  destPath: string;
+  start: number;
+  end: number; // exclusive
+  parallelism: number;
+  onProgress: ProgressCallback;
+  controller?: JobController;
+}): Promise<void> {
+  const { url, destPath, start, end, parallelism, onProgress, controller } = opts;
+  const sliceSize = end - start;
+  if (sliceSize <= 0) throw new Error(`Invalid range: ${start}-${end}`);
+  if (controller) controller.throwIfCancelled();
+
+  // Don't sub-divide tiny slices — that just adds HTTP overhead.
+  const minSubSize = 4 * 1024 * 1024; // 4 MB
+  const subParts = Math.max(
+    1,
+    Math.min(parallelism, Math.ceil(sliceSize / minSubSize)),
+  );
+  const subSize = Math.ceil(sliceSize / subParts);
+
+  // Pre-create the destination at zero size; sub-ranges write at their offsets.
+  const fd = await fsp.open(destPath, "w");
+  let transferred = 0;
+  let aborted = false;
+
+  const fail = (err: Error) => {
+    if (aborted) return;
+    aborted = true;
+    // Surface the first error; other in-flight ranges will see aborted=true
+    // and their own controller-cancel/stream-destroy will unwind them.
+    failError = err;
+  };
+  let failError: Error | null = null;
+
+  try {
+    const tasks: Promise<void>[] = [];
+    for (let i = 0; i < subParts; i++) {
+      const subStart = start + i * subSize;
+      const subEnd = Math.min(start + (i + 1) * subSize, end);
+      if (subStart >= subEnd) break;
+      const writeOffset = i * subSize;
+      const expectedBytes = subEnd - subStart;
+
+      tasks.push(
+        (async () => {
+          let attempt = 0;
+          const maxAttempts = 5;
+          while (true) {
+            attempt++;
+            if (aborted) return;
+            if (controller) controller.throwIfCancelled();
+            try {
+              const stream = got.stream(url, {
+                headers: {
+                  ...BROWSER_HEADERS,
+                  range: `bytes=${subStart}-${subEnd - 1}`,
+                },
+                retry: { limit: 0 }, // we manage our own retry
+              });
+
+              const onCancel = () => {
+                try {
+                  stream.destroy(new CancellationError());
+                } catch {
+                  // ignore
+                }
+              };
+              if (controller) controller.onCancel(onCancel);
+
+              // Verify the server honored the Range header.
+              await new Promise<void>((resolve, reject) => {
+                stream.once("response", (res) => {
+                  if (res.statusCode === 206) {
+                    resolve();
+                  } else if (res.statusCode === 200) {
+                    reject(
+                      new Error(
+                        "server returned 200 instead of 206 — Range not honored",
+                      ),
+                    );
+                  } else {
+                    reject(
+                      new Error(
+                        `unexpected status ${res.statusCode} for range request`,
+                      ),
+                    );
+                  }
+                });
+                stream.once("error", reject);
+              });
+
+              let written = 0;
+              for await (const chunk of stream) {
+                if (aborted) return;
+                if (controller) controller.throwIfCancelled();
+                const buf = chunk as Buffer;
+                await fd.write(buf, 0, buf.length, writeOffset + written);
+                written += buf.length;
+                transferred += buf.length;
+                onProgress(transferred, sliceSize);
+              }
+
+              if (written < expectedBytes) {
+                throw new Error(
+                  `sub-range short read: got ${written} of ${expectedBytes} bytes`,
+                );
+              }
+              return; // success
+            } catch (err) {
+              if (err instanceof CancellationError) throw err;
+              if (attempt >= maxAttempts) {
+                fail(err instanceof Error ? err : new Error(String(err)));
+                return;
+              }
+              // Reset our writer offset for this sub-range and retry.
+              transferred -= 0; // we keep transferred — it's just a progress UI counter
+              const backoff = Math.min(15_000, 1000 * 2 ** (attempt - 1));
+              logger.warn(
+                { err, attempt, subStart, subEnd },
+                "sub-range fetch failed; retrying",
+              );
+              await new Promise((r) => setTimeout(r, backoff));
+            }
+          }
+        })(),
+      );
+    }
+    await Promise.all(tasks);
+    if (failError) throw failError;
+  } finally {
+    await fd.close();
+  }
+}
+
+/**
  * Returns true when an incoming size is "close enough" to the probed/expected size.
  * Some servers report slightly different Content-Length than the actual byte count
  * (e.g. transfer-encoding shenanigans), so we allow a 1% tolerance.
