@@ -11,6 +11,86 @@ export interface VideoMeta {
 }
 
 /**
+ * Probes a remote URL with ffprobe (it issues HTTP Range requests under the
+ * hood) to discover whether it's a video and, if so, its duration / dims.
+ * Returns null for non-video sources or when probing fails.
+ */
+export async function probeVideoFromUrl(url: string): Promise<VideoMeta | null> {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-headers",
+        "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\\r\\n",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "format=duration:stream=width,height,duration",
+        "-of",
+        "json",
+        url,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.on("data", (c: Buffer) => (stdout += c.toString()));
+    proc.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
+
+    // Cap probe at 60s — some servers/CDNs take a while on first range request.
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 60_000);
+
+    proc.once("error", (err) => {
+      clearTimeout(timer);
+      logger.warn({ err }, "ffprobe URL spawn failed");
+      resolve(null);
+    });
+
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        logger.info(
+          { code, stderr: stderr.slice(-200), url },
+          "ffprobe URL exit non-zero — not treating as video",
+        );
+        resolve(null);
+        return;
+      }
+      try {
+        const data = JSON.parse(stdout) as {
+          streams?: Array<{ width?: number; height?: number; duration?: string }>;
+          format?: { duration?: string };
+        };
+        const stream = data.streams?.[0];
+        if (!stream || !stream.width || !stream.height) {
+          resolve(null);
+          return;
+        }
+        const durStr = data.format?.duration ?? stream.duration;
+        const duration = durStr !== undefined ? Number(durStr) : NaN;
+        if (!Number.isFinite(duration) || duration <= 0) {
+          resolve({ duration: 0, width: stream.width, height: stream.height });
+          return;
+        }
+        resolve({ duration, width: stream.width, height: stream.height });
+      } catch (err) {
+        logger.warn({ err }, "ffprobe URL parse failed");
+        resolve(null);
+      }
+    });
+  });
+}
+
+/**
  * Extracts video duration and dimensions using ffprobe.
  * Returns null when the file is not a video or ffprobe fails.
  */
