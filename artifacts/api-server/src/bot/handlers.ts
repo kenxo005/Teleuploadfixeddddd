@@ -35,8 +35,18 @@ const URL_REGEX_SINGLE = /https?:\/\/[^\s<>"']+/i;
 const PROGRESS_EDIT_INTERVAL_MS = 2500;
 // gramjs documents 16 as the stable max; pushing higher risks FLOOD_WAIT.
 // 16 workers × 512KB parts = 8MB in flight per file. With Telegram's ~50ms
-// RTT this gives a theoretical ceiling around 160 MB/s.
+// RTT this gives a theoretical ceiling around 160 MB/s per part.
 const UPLOAD_WORKERS = 16;
+// Number of parts uploaded simultaneously for big-file split jobs. Going from
+// 1 → 2 typically doubles aggregate throughput on multi-part uploads, and 2
+// uploaders × 16 workers = 32 in-flight connections, still under FLOOD_WAIT
+// thresholds for normal use. Configurable via UPLOAD_PART_CONCURRENCY.
+const UPLOAD_PART_CONCURRENCY = (() => {
+  const raw = process.env["UPLOAD_PART_CONCURRENCY"];
+  const n = raw ? Number(raw) : 2;
+  if (!Number.isFinite(n) || n < 1) return 2;
+  return Math.min(4, Math.max(1, Math.floor(n))); // safety clamp 1..4
+})();
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
 let aria2Available: boolean | null = null;
@@ -1108,6 +1118,7 @@ async function uploadInParts(
     return { index: i + 1, total: partCount, start, end, size, fileName };
   });
 
+  const concurrency = Math.min(UPLOAD_PART_CONCURRENCY, partCount);
   await editStatus(
     [
       `✅ <b>Download complete</b>`,
@@ -1117,96 +1128,114 @@ async function uploadInParts(
       ``,
       `📦 Will upload as ${partCount} parts (≤ ${prettyBytes(MAX_PART_BYTES)} each)`,
       `🧹 Each part is extracted, uploaded, then immediately deleted to save disk.`,
-      `📤 Starting multi-part upload (${UPLOAD_WORKERS} workers per part)...`,
+      `📤 Starting multi-part upload (${concurrency} part${concurrency > 1 ? "s" : ""} in parallel × ${UPLOAD_WORKERS} workers)...`,
     ].join("\n"),
   );
 
   const uploadStartedAt = Date.now();
   let totalUploaded = 0;
+  let completedParts = 0;
+  const inFlight = new Map<number, { fileName: string; transferred: number; total: number }>();
 
-  for (const part of partsMeta) {
-    controller.throwIfCancelled();
-
-    // Step 1: extract this part from the original to a temp file.
-    const partPath = path.join(meta.tempDir, part.fileName);
-    const extractStarted = Date.now();
-    await editStatus(
-      [
-        `📦 <b>Preparing part ${part.index} / ${part.total}</b>`,
-        `<code>${escapeHtml(part.fileName)}</code>`,
-        `Slicing ${prettyBytes(part.size)} from source...`,
-      ].join("\n"),
+  // Shared progress reporter — aggregates state across all parallel parts.
+  const progressThrottle = throttle<void>(async () => {
+    const inFlightTransferred = Array.from(inFlight.values()).reduce(
+      (sum, p) => sum + p.transferred,
+      0,
     );
-    await extractRange({
-      sourcePath: downloaded.filePath,
-      destPath: partPath,
-      start: part.start,
-      end: part.end,
-    });
-    controller.throwIfCancelled();
-    const extractElapsed = (Date.now() - extractStarted) / 1000;
+    const cumulative = totalUploaded + inFlightTransferred;
+    const elapsed = (Date.now() - uploadStartedAt) / 1000;
+    const speed = cumulative / Math.max(0.001, elapsed);
+    const lines = [
+      `⬆️ <b>Multi-part upload</b> (${completedParts}/${partCount} done, ${inFlight.size} in flight)`,
+      `<code>${escapeHtml(downloaded.fileName)}</code>`,
+      `Total: ${prettyBytes(cumulative)} / ${prettyBytes(downloaded.size)} · ${prettyBytes(speed)}/s`,
+      ``,
+    ];
+    for (const [idx, p] of Array.from(inFlight.entries()).sort((a, b) => a[0] - b[0])) {
+      const pct = p.total > 0 ? ((p.transferred / p.total) * 100).toFixed(1) : "0.0";
+      lines.push(
+        `· part ${idx}/${partCount}: ${prettyBytes(p.transferred)} / ${prettyBytes(p.total)} (${pct}%)`,
+      );
+    }
+    await editStatus(lines.join("\n"));
+  }, PROGRESS_EDIT_INTERVAL_MS);
 
-    // Step 2: upload the part.
-    const partStarted = Date.now();
-    const partThrottle = throttle<{ transferred: number; total: number }>(
-      async (v) => {
-        const cumulative = totalUploaded + v.transferred;
-        await editStatus(
-          [
-            `⬆️ <b>Uploading part ${part.index} / ${part.total}</b>`,
-            `<code>${escapeHtml(part.fileName)}</code>`,
-            formatProgress({
-              phase: "Uploading",
-              fileName: part.fileName,
-              transferred: v.transferred,
-              total: v.total,
-              startedAt: partStarted,
-            }),
-            ``,
-            `Total so far: ${prettyBytes(cumulative)} / ${prettyBytes(downloaded.size)}`,
-            `(slice took ${extractElapsed.toFixed(1)}s)`,
-          ].join("\n"),
-        );
-      },
-      PROGRESS_EDIT_INTERVAL_MS,
-    );
+  // Worker-pool scheduler: spawn `concurrency` workers, each pulls the next
+  // part index from a shared cursor.
+  let cursor = 0;
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      controller.throwIfCancelled();
+      const myIndex = cursor++;
+      if (myIndex >= partsMeta.length) return;
+      const part = partsMeta[myIndex];
+      if (!part) return;
+      const partPath = path.join(meta.tempDir, part.fileName);
 
-    const customFile = new CustomFile(part.fileName, part.size, partPath);
-    try {
-      await client.sendFile(peer, {
-        file: customFile,
-        caption: `<code>${escapeHtml(part.fileName)}</code>\nPart ${part.index} / ${part.total} · ${prettyBytes(part.size)}`,
-        parseMode: "html",
-        forceDocument: true,
-        attributes: [
-          new Api.DocumentAttributeFilename({ fileName: part.fileName }),
-        ],
-        workers: UPLOAD_WORKERS,
-        progressCallback: ((progress: number) => {
-          if (controller.cancelled) {
-            throw new Error("__CANCELLED__");
-          }
-          const transferred = Math.round(progress * part.size);
-          partThrottle.schedule({ transferred, total: part.size });
-        }) as never,
+      // Step 1: slice this part out of the original to a temp file.
+      await extractRange({
+        sourcePath: downloaded.filePath,
+        destPath: partPath,
+        start: part.start,
+        end: part.end,
       });
-    } catch (err) {
-      if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
-        controller.cancel();
-        controller.throwIfCancelled();
+      controller.throwIfCancelled();
+
+      // Step 2: upload it. Track per-part progress in the shared map.
+      inFlight.set(part.index, { fileName: part.fileName, transferred: 0, total: part.size });
+      progressThrottle.schedule();
+
+      const customFile = new CustomFile(part.fileName, part.size, partPath);
+      try {
+        await client.sendFile(peer, {
+          file: customFile,
+          caption: `<code>${escapeHtml(part.fileName)}</code>\nPart ${part.index} / ${part.total} · ${prettyBytes(part.size)}`,
+          parseMode: "html",
+          forceDocument: true,
+          attributes: [
+            new Api.DocumentAttributeFilename({ fileName: part.fileName }),
+          ],
+          workers: UPLOAD_WORKERS,
+          progressCallback: ((progress: number) => {
+            if (controller.cancelled) {
+              throw new Error("__CANCELLED__");
+            }
+            const transferred = Math.round(progress * part.size);
+            const slot = inFlight.get(part.index);
+            if (slot) slot.transferred = transferred;
+            progressThrottle.schedule();
+          }) as never,
+        });
+      } catch (err) {
+        // Make sure a failed part doesn't leave a stale temp file behind.
+        try { await fsp.unlink(partPath); } catch { /* ignore */ }
+        inFlight.delete(part.index);
+        if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
+          controller.cancel();
+          controller.throwIfCancelled();
+        }
+        throw err;
       }
-      throw err;
-    }
-    await partThrottle.flush();
 
-    totalUploaded += part.size;
-
-    // Step 3: delete the part file immediately to free disk for the next slice.
-    try {
-      await fsp.unlink(partPath);
-    } catch (err) {
-      logger.warn({ err, partPath }, "failed to unlink uploaded part");
+      // Step 3: ack — free the slice immediately, update aggregate counters.
+      inFlight.delete(part.index);
+      totalUploaded += part.size;
+      completedParts += 1;
+      try {
+        await fsp.unlink(partPath);
+      } catch (err) {
+        logger.warn({ err, partPath }, "failed to unlink uploaded part");
+      }
+      progressThrottle.schedule();
     }
+  };
+
+  const workers = Array.from({ length: concurrency }, () => runWorker());
+  try {
+    await Promise.all(workers);
+  } finally {
+    await progressThrottle.flush();
   }
 
   // All parts uploaded — now we can safely delete the original.
