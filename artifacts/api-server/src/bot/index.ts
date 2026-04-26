@@ -47,12 +47,39 @@ export async function startTelegramBot(): Promise<TelegramClient | null> {
   const sessionString = await loadSession();
   const session = new StringSession(sessionString);
 
+  // Optional MTProto proxy — set MTPROTO_PROXY_HOST + MTPROTO_PROXY_PORT
+  // (and MTPROTO_PROXY_SECRET for an MTProto-secret proxy) to route the
+  // bot's Telegram connection through it. Useful when the default route to
+  // Telegram DCs is slow.
+  const proxyHost = process.env["MTPROTO_PROXY_HOST"];
+  const proxyPortRaw = process.env["MTPROTO_PROXY_PORT"];
+  const proxySecret = process.env["MTPROTO_PROXY_SECRET"];
+  let proxy: Record<string, unknown> | undefined;
+  if (proxyHost && proxyPortRaw) {
+    const proxyPort = Number(proxyPortRaw);
+    if (Number.isFinite(proxyPort) && proxyPort > 0) {
+      proxy = {
+        ip: proxyHost,
+        port: proxyPort,
+        MTProxy: true,
+        secret: proxySecret ?? "",
+      };
+      logger.info(
+        { proxyHost, proxyPort, hasSecret: !!proxySecret },
+        "Using MTProto proxy",
+      );
+    } else {
+      logger.warn({ proxyPortRaw }, "Invalid MTPROTO_PROXY_PORT, skipping proxy");
+    }
+  }
+
   const client = new TelegramClient(session, apiId, apiHash, {
     connectionRetries: 10,
     requestRetries: 5,
     autoReconnect: true,
     useWSS: false,
     maxConcurrentDownloads: 16,
+    ...(proxy ? { proxy: proxy as never } : {}),
   });
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

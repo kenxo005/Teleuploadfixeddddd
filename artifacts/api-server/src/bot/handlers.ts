@@ -24,8 +24,11 @@ import { splitFile } from "./splitFile";
 import { escapeHtml, formatProgress, throttle } from "./progress";
 import { JobController, isCancellation } from "./jobController";
 
-// Telegram caps a single bot upload at 2 GB; we leave 1 MB headroom per part.
-const MAX_PART_BYTES = 2 * 1024 * 1024 * 1024 - 1024 * 1024;
+// Telegram caps a single bot upload at 2 GB. gramjs's MTProto upload is
+// flaky right at that boundary (it occasionally returns FILE_PARTS_INVALID
+// from upload.SaveBigFilePart) so we keep parts comfortably under it.
+// 1.5 GB leaves plenty of headroom for the 8000-part / 512KB-part quirks.
+const MAX_PART_BYTES = 1500 * 1024 * 1024;
 // Hard ceiling — disk safety guard.
 const ABSOLUTE_MAX_BYTES = 16 * 1024 * 1024 * 1024;
 const URL_REGEX_GLOBAL = /(https?:\/\/[^\s<>"']+)/gi;

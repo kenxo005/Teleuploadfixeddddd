@@ -206,20 +206,34 @@ export async function downloadWithAria2(opts: {
     "--console-log-level=notice",
     "--download-result=full",
     "--check-certificate=true",
-    // 16 parallel ranges hammer some servers; 8 is a much safer default and
-    // still saturates most home connections.
+    // Maximum parallelism — 16 connections per server, 16 splits per file.
     "-x",
-    "8",
+    "16",
     "-s",
-    "8",
-    "--min-split-size=10M",
-    "--max-tries=5",
-    "--retry-wait=3",
-    "--lowest-speed-limit=10K",
+    "16",
+    "-j",
+    "16",
+    "--max-connection-per-server=16",
+    "--split=16",
+    "--min-split-size=4M",
+    "--piece-length=4M",
+    // Be very patient with retries — large downloads on flaky CDNs benefit
+    // from many retry attempts. We do NOT set --lowest-speed-limit because
+    // it makes aria2 abort with code 5 the moment a CDN throttles briefly,
+    // which then forces the slow single-stream fallback.
+    "--max-tries=30",
+    "--retry-wait=5",
+    "--max-file-not-found=10",
+    "--connect-timeout=60",
+    "--timeout=300",
     "--allow-overwrite=true",
     "--auto-file-renaming=false",
     "--continue=true",
     "--remote-time=true",
+    "--enable-http-keep-alive=true",
+    "--enable-http-pipelining=false",
+    "--http-accept-gzip=false",
+    "--reuse-uri=true",
     `--user-agent=${BROWSER_UA}`,
     "--header=Accept: */*",
     "--header=Accept-Language: en-US,en;q=0.9",
@@ -505,12 +519,13 @@ export async function downloadFile(opts: {
   controller?: JobController;
 }): Promise<DownloadResult> {
   const errors: string[] = [];
+  const ARIA2_ATTEMPTS = 5;
 
-  // Up to 2 aria2 attempts. The second attempt resumes from the partial file
-  // via aria2's --continue=true, so it picks up where the first left off
-  // instead of restarting from byte 0.
+  // Up to ARIA2_ATTEMPTS aria2 attempts. Each attempt resumes from the
+  // partial file via aria2's --continue=true, so it picks up where the last
+  // left off instead of restarting from byte 0.
   if (opts.preferAria2) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= ARIA2_ATTEMPTS; attempt++) {
       if (opts.controller) opts.controller.throwIfCancelled();
       try {
         const r = await downloadWithAria2(opts);
@@ -518,19 +533,28 @@ export async function downloadFile(opts: {
         const msg = `aria2c attempt ${attempt} finished but file is ${r.size} bytes (expected ~${opts.expectedSize}).`;
         logger.warn(msg);
         errors.push(msg);
-        if (attempt < 2) continue;
+        if (attempt < ARIA2_ATTEMPTS) {
+          // brief backoff before retrying — gives flaky CDNs a moment
+          await new Promise((res) => setTimeout(res, 2000));
+          continue;
+        }
       } catch (err) {
         if (err instanceof CancellationError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn({ err, attempt }, "aria2c download attempt failed");
         errors.push(`aria2 attempt ${attempt}: ${msg}`);
-        if (attempt < 2) continue;
+        if (attempt < ARIA2_ATTEMPTS) {
+          await new Promise((res) => setTimeout(res, 2000));
+          continue;
+        }
       }
     }
   }
 
   // Final fallback: single-stream got with HTTP Range resume from whatever
-  // bytes aria2 already wrote. Avoid wiping the partial file here.
+  // bytes aria2 already wrote. This is much slower than aria2 (single TCP
+  // stream, no parallelism), so we only reach here if aria2 truly couldn't
+  // finish. Avoid wiping the partial file here.
   try {
     const r = await downloadWithGot(opts);
     if (isCompleteSize(r.size, opts.expectedSize)) return r;
