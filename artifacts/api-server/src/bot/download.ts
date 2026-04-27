@@ -532,130 +532,141 @@ export async function downloadRange(opts: {
   start: number;
   end: number; // exclusive
   parallelism: number;
+  /**
+   * Size in bytes of each individual HTTP Range request. The slice is split
+   * into `ceil(sliceSize / chunkBytes)` chunks and `parallelism` workers
+   * pull from that queue. Smaller chunkBytes ⇒ TCP connections are recycled
+   * more often, which avoids the per-connection bandwidth throttling many
+   * CDNs apply once a connection has transferred a few hundred MB.
+   * Defaults to 32 MiB.
+   */
+  chunkBytes?: number;
   onProgress: ProgressCallback;
   controller?: JobController;
 }): Promise<void> {
   const { url, destPath, start, end, parallelism, onProgress, controller } = opts;
+  const chunkBytes = opts.chunkBytes ?? 32 * 1024 * 1024;
   const sliceSize = end - start;
   if (sliceSize <= 0) throw new Error(`Invalid range: ${start}-${end}`);
   if (controller) controller.throwIfCancelled();
 
-  // Don't sub-divide tiny slices — that just adds HTTP overhead.
-  const minSubSize = 4 * 1024 * 1024; // 4 MB
-  const subParts = Math.max(
-    1,
-    Math.min(parallelism, Math.ceil(sliceSize / minSubSize)),
-  );
-  const subSize = Math.ceil(sliceSize / subParts);
+  // Build a queue of fixed-size chunks. Workers pull from the head of the
+  // queue, fetch one chunk over a fresh HTTP connection, write it at the
+  // correct offset in the destination file, then loop. This naturally
+  // rotates connections and rebalances load when one connection slows down.
+  interface Chunk {
+    subStart: number;
+    subEnd: number;
+    writeOffset: number;
+  }
+  const chunks: Chunk[] = [];
+  for (let off = 0; off < sliceSize; off += chunkBytes) {
+    const subStart = start + off;
+    const subEnd = Math.min(start + off + chunkBytes, end);
+    chunks.push({ subStart, subEnd, writeOffset: off });
+  }
+  const workerCount = Math.max(1, Math.min(parallelism, chunks.length));
 
-  // Pre-create the destination at zero size; sub-ranges write at their offsets.
   const fd = await fsp.open(destPath, "w");
   let transferred = 0;
   let aborted = false;
-
+  let failError: Error | null = null;
   const fail = (err: Error) => {
     if (aborted) return;
     aborted = true;
-    // Surface the first error; other in-flight ranges will see aborted=true
-    // and their own controller-cancel/stream-destroy will unwind them.
     failError = err;
   };
-  let failError: Error | null = null;
+
+  let cursor = 0;
+  const nextChunk = (): Chunk | null => {
+    if (cursor >= chunks.length) return null;
+    return chunks[cursor++]!;
+  };
+
+  const fetchOneChunk = async (chunk: Chunk): Promise<void> => {
+    const expectedBytes = chunk.subEnd - chunk.subStart;
+    const maxAttempts = 6;
+    let attempt = 0;
+    while (true) {
+      attempt++;
+      if (aborted) return;
+      if (controller) controller.throwIfCancelled();
+      let writtenThisAttempt = 0;
+      try {
+        const stream = got.stream(url, {
+          headers: {
+            ...BROWSER_HEADERS,
+            range: `bytes=${chunk.subStart}-${chunk.subEnd - 1}`,
+          },
+          retry: { limit: 0 },
+          // Stall detector: if we don't receive ANY bytes for 30 s the
+          // CDN has likely throttled this connection to a crawl. Abort and
+          // retry on a brand new TCP connection.
+          timeout: { socket: 30_000 },
+        });
+        const onCancel = () => {
+          try { stream.destroy(new CancellationError()); } catch { /* ignore */ }
+        };
+        if (controller) controller.onCancel(onCancel);
+
+        await new Promise<void>((resolve, reject) => {
+          stream.once("response", (res) => {
+            if (res.statusCode === 206) resolve();
+            else if (res.statusCode === 200) reject(new Error("server returned 200 — Range not honored"));
+            else reject(new Error(`unexpected status ${res.statusCode} for range request`));
+          });
+          stream.once("error", reject);
+        });
+
+        for await (const buf of stream) {
+          if (aborted) return;
+          if (controller) controller.throwIfCancelled();
+          const chunkBuf = buf as Buffer;
+          await fd.write(
+            chunkBuf,
+            0,
+            chunkBuf.length,
+            chunk.writeOffset + writtenThisAttempt,
+          );
+          writtenThisAttempt += chunkBuf.length;
+          transferred += chunkBuf.length;
+          onProgress(transferred, sliceSize);
+        }
+
+        if (writtenThisAttempt < expectedBytes) {
+          throw new Error(
+            `chunk short read: got ${writtenThisAttempt} of ${expectedBytes} bytes`,
+          );
+        }
+        return; // success
+      } catch (err) {
+        // Roll back the partial-progress counter so retries don't double-count.
+        transferred -= writtenThisAttempt;
+        if (err instanceof CancellationError) throw err;
+        if (attempt >= maxAttempts) {
+          fail(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        const backoff = Math.min(15_000, 500 * 2 ** (attempt - 1));
+        logger.warn(
+          { err: err instanceof Error ? err.message : err, attempt, sub: `${chunk.subStart}-${chunk.subEnd}` },
+          "chunk fetch failed; retrying on fresh connection",
+        );
+        await new Promise((r) => setTimeout(r, backoff));
+      }
+    }
+  };
+
+  const runWorker = async (): Promise<void> => {
+    while (!aborted) {
+      const chunk = nextChunk();
+      if (!chunk) return;
+      await fetchOneChunk(chunk);
+    }
+  };
 
   try {
-    const tasks: Promise<void>[] = [];
-    for (let i = 0; i < subParts; i++) {
-      const subStart = start + i * subSize;
-      const subEnd = Math.min(start + (i + 1) * subSize, end);
-      if (subStart >= subEnd) break;
-      const writeOffset = i * subSize;
-      const expectedBytes = subEnd - subStart;
-
-      tasks.push(
-        (async () => {
-          let attempt = 0;
-          const maxAttempts = 5;
-          while (true) {
-            attempt++;
-            if (aborted) return;
-            if (controller) controller.throwIfCancelled();
-            try {
-              const stream = got.stream(url, {
-                headers: {
-                  ...BROWSER_HEADERS,
-                  range: `bytes=${subStart}-${subEnd - 1}`,
-                },
-                retry: { limit: 0 }, // we manage our own retry
-              });
-
-              const onCancel = () => {
-                try {
-                  stream.destroy(new CancellationError());
-                } catch {
-                  // ignore
-                }
-              };
-              if (controller) controller.onCancel(onCancel);
-
-              // Verify the server honored the Range header.
-              await new Promise<void>((resolve, reject) => {
-                stream.once("response", (res) => {
-                  if (res.statusCode === 206) {
-                    resolve();
-                  } else if (res.statusCode === 200) {
-                    reject(
-                      new Error(
-                        "server returned 200 instead of 206 — Range not honored",
-                      ),
-                    );
-                  } else {
-                    reject(
-                      new Error(
-                        `unexpected status ${res.statusCode} for range request`,
-                      ),
-                    );
-                  }
-                });
-                stream.once("error", reject);
-              });
-
-              let written = 0;
-              for await (const chunk of stream) {
-                if (aborted) return;
-                if (controller) controller.throwIfCancelled();
-                const buf = chunk as Buffer;
-                await fd.write(buf, 0, buf.length, writeOffset + written);
-                written += buf.length;
-                transferred += buf.length;
-                onProgress(transferred, sliceSize);
-              }
-
-              if (written < expectedBytes) {
-                throw new Error(
-                  `sub-range short read: got ${written} of ${expectedBytes} bytes`,
-                );
-              }
-              return; // success
-            } catch (err) {
-              if (err instanceof CancellationError) throw err;
-              if (attempt >= maxAttempts) {
-                fail(err instanceof Error ? err : new Error(String(err)));
-                return;
-              }
-              // Reset our writer offset for this sub-range and retry.
-              transferred -= 0; // we keep transferred — it's just a progress UI counter
-              const backoff = Math.min(15_000, 1000 * 2 ** (attempt - 1));
-              logger.warn(
-                { err, attempt, subStart, subEnd },
-                "sub-range fetch failed; retrying",
-              );
-              await new Promise((r) => setTimeout(r, backoff));
-            }
-          }
-        })(),
-      );
-    }
-    await Promise.all(tasks);
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     if (failError) throw failError;
   } finally {
     await fd.close();
