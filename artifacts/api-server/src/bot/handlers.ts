@@ -52,32 +52,31 @@ const PROGRESS_EDIT_INTERVAL_MS = 2500;
 // env-configurable so you can tune for your DC / network.
 const UPLOAD_WORKERS = (() => {
   const raw = process.env["UPLOAD_WORKERS"];
-  const n = raw ? Number(raw) : 48;
-  if (!Number.isFinite(n) || n < 1) return 48;
-  return Math.min(128, Math.max(1, Math.floor(n))); // safety clamp 1..128
+  const n = raw ? Number(raw) : 96;
+  if (!Number.isFinite(n) || n < 1) return 96;
+  return Math.min(256, Math.max(1, Math.floor(n))); // safety clamp 1..256
 })();
 const UPLOAD_PART_CONCURRENCY = (() => {
   const raw = process.env["UPLOAD_PART_CONCURRENCY"];
-  const n = raw ? Number(raw) : 4;
-  if (!Number.isFinite(n) || n < 1) return 4;
-  return Math.min(8, Math.max(1, Math.floor(n))); // safety clamp 1..8
+  const n = raw ? Number(raw) : 6;
+  if (!Number.isFinite(n) || n < 1) return 6;
+  return Math.min(12, Math.max(1, Math.floor(n))); // safety clamp 1..12
 })();
 // How many parallel sub-range fetchers a single slice download uses, and how
 // big each sub-range request is. Smaller sub-ranges = more frequent fresh TCP
 // connections, which sidesteps the per-connection throttling most CDNs apply
-// after the first few hundred MB. 32 MB per request × 16 parallel = ~512 MB
-// in flight per slice, with each connection turning over every ~30 s on a
-// 10 Mbps link (so throttle never has time to engage).
+// once a connection has moved a few hundred MB. 16 MB per request × 32
+// parallel = ~512 MB in flight per slice, every connection retired in 5–15 s.
 const DOWNLOAD_PARALLELISM = (() => {
   const raw = process.env["DOWNLOAD_PARALLELISM"];
-  const n = raw ? Number(raw) : 16;
-  if (!Number.isFinite(n) || n < 1) return 16;
-  return Math.min(64, Math.max(1, Math.floor(n)));
+  const n = raw ? Number(raw) : 32;
+  if (!Number.isFinite(n) || n < 1) return 32;
+  return Math.min(128, Math.max(1, Math.floor(n)));
 })();
 const DOWNLOAD_SUBRANGE_BYTES = (() => {
   const raw = process.env["DOWNLOAD_SUBRANGE_MB"];
-  const n = raw ? Number(raw) : 32;
-  if (!Number.isFinite(n) || n < 1) return 32 * 1024 * 1024;
+  const n = raw ? Number(raw) : 16;
+  if (!Number.isFinite(n) || n < 1) return 16 * 1024 * 1024;
   return Math.min(256, Math.max(1, Math.floor(n))) * 1024 * 1024;
 })();
 const PENDING_TTL_MS = 10 * 60 * 1000;

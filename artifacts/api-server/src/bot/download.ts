@@ -583,27 +583,39 @@ export async function downloadRange(opts: {
     return chunks[cursor++]!;
   };
 
+  // Minimum throughput we tolerate per active connection. Anything slower
+  // than this for ~6 s in a row → the CDN throttled the connection; we
+  // abort it and re-issue the chunk on a fresh TCP socket. This is what
+  // keeps the overall download speed flat instead of decaying over time.
+  const MIN_BYTES_PER_SECOND = 256 * 1024; // 256 KB/s
+  const SLOW_WINDOW_MS = 6_000;
+
   const fetchOneChunk = async (chunk: Chunk): Promise<void> => {
     const expectedBytes = chunk.subEnd - chunk.subStart;
-    const maxAttempts = 6;
+    const maxAttempts = 8;
     let attempt = 0;
+    let chunkOffsetWithinSlice = chunk.writeOffset;
+    let remainingStart = chunk.subStart;
+    let remainingEnd = chunk.subEnd;
     while (true) {
       attempt++;
       if (aborted) return;
       if (controller) controller.throwIfCancelled();
       let writtenThisAttempt = 0;
+      let watchdog: NodeJS.Timeout | null = null;
+      let streamRef: ReturnType<typeof got.stream> | null = null;
       try {
         const stream = got.stream(url, {
           headers: {
             ...BROWSER_HEADERS,
-            range: `bytes=${chunk.subStart}-${chunk.subEnd - 1}`,
+            range: `bytes=${remainingStart}-${remainingEnd - 1}`,
           },
           retry: { limit: 0 },
-          // Stall detector: if we don't receive ANY bytes for 30 s the
-          // CDN has likely throttled this connection to a crawl. Abort and
-          // retry on a brand new TCP connection.
-          timeout: { socket: 30_000 },
+          // Hard "no bytes at all" stall ceiling. Aggressive — we'd much
+          // rather rotate to a fresh connection than ride a slow one.
+          timeout: { socket: 10_000 },
         });
+        streamRef = stream;
         const onCancel = () => {
           try { stream.destroy(new CancellationError()); } catch { /* ignore */ }
         };
@@ -618,6 +630,21 @@ export async function downloadRange(opts: {
           stream.once("error", reject);
         });
 
+        // Slow-progress watchdog: every SLOW_WINDOW_MS we measure how many
+        // bytes arrived; if it's below MIN_BYTES_PER_SECOND × window we kill
+        // this connection so the worker grabs a fresh one.
+        let bytesAtLastTick = 0;
+        watchdog = setInterval(() => {
+          const delta = writtenThisAttempt - bytesAtLastTick;
+          bytesAtLastTick = writtenThisAttempt;
+          const minExpected = (MIN_BYTES_PER_SECOND * SLOW_WINDOW_MS) / 1000;
+          if (delta < minExpected) {
+            try {
+              stream.destroy(new Error("connection too slow — rotating"));
+            } catch { /* ignore */ }
+          }
+        }, SLOW_WINDOW_MS);
+
         for await (const buf of stream) {
           if (aborted) return;
           if (controller) controller.throwIfCancelled();
@@ -626,7 +653,7 @@ export async function downloadRange(opts: {
             chunkBuf,
             0,
             chunkBuf.length,
-            chunk.writeOffset + writtenThisAttempt,
+            chunkOffsetWithinSlice + writtenThisAttempt,
           );
           writtenThisAttempt += chunkBuf.length;
           transferred += chunkBuf.length;
@@ -640,19 +667,34 @@ export async function downloadRange(opts: {
         }
         return; // success
       } catch (err) {
-        // Roll back the partial-progress counter so retries don't double-count.
-        transferred -= writtenThisAttempt;
         if (err instanceof CancellationError) throw err;
+        // We keep what we already wrote on disk and just resume the rest of
+        // the chunk on a brand new TCP connection. This means a slow / dead
+        // connection costs us at most SLOW_WINDOW_MS of stalled bandwidth,
+        // never a re-download of bytes already on disk.
+        chunkOffsetWithinSlice += writtenThisAttempt;
+        remainingStart += writtenThisAttempt;
+        if (remainingStart >= remainingEnd) return; // all bytes accounted for
         if (attempt >= maxAttempts) {
           fail(err instanceof Error ? err : new Error(String(err)));
           return;
         }
-        const backoff = Math.min(15_000, 500 * 2 ** (attempt - 1));
+        const backoff = Math.min(5_000, 250 * 2 ** Math.min(attempt - 1, 4));
         logger.warn(
-          { err: err instanceof Error ? err.message : err, attempt, sub: `${chunk.subStart}-${chunk.subEnd}` },
-          "chunk fetch failed; retrying on fresh connection",
+          {
+            err: err instanceof Error ? err.message : err,
+            attempt,
+            sub: `${remainingStart}-${remainingEnd}`,
+            wrote: writtenThisAttempt,
+          },
+          "chunk fetch failed/slow; resuming on fresh connection",
         );
         await new Promise((r) => setTimeout(r, backoff));
+      } finally {
+        if (watchdog) clearInterval(watchdog);
+        if (streamRef) {
+          try { streamRef.destroy(); } catch { /* ignore */ }
+        }
       }
     }
   };

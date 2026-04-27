@@ -50,7 +50,8 @@ export async function startTelegramBot(): Promise<TelegramClient | null> {
   // Optional MTProto proxy — set MTPROTO_PROXY_HOST + MTPROTO_PROXY_PORT
   // (and MTPROTO_PROXY_SECRET for an MTProto-secret proxy) to route the
   // bot's Telegram connection through it. Useful when the default route to
-  // Telegram DCs is slow.
+  // Telegram DCs is slow. If no proxy is configured we'll auto-discover a
+  // fast public MTProto proxy (unless AUTO_MTPROTO_PROXY=0).
   const proxyHost = process.env["MTPROTO_PROXY_HOST"];
   const proxyPortRaw = process.env["MTPROTO_PROXY_PORT"];
   const proxySecret = process.env["MTPROTO_PROXY_SECRET"];
@@ -66,10 +67,24 @@ export async function startTelegramBot(): Promise<TelegramClient | null> {
       };
       logger.info(
         { proxyHost, proxyPort, hasSecret: !!proxySecret },
-        "Using MTProto proxy",
+        "Using MTProto proxy (from env)",
       );
     } else {
       logger.warn({ proxyPortRaw }, "Invalid MTPROTO_PROXY_PORT, skipping proxy");
+    }
+  } else if (process.env["AUTO_MTPROTO_PROXY"] === "1") {
+    const auto = await pickFastPublicMtprotoProxy();
+    if (auto) {
+      proxy = {
+        ip: auto.host,
+        port: auto.port,
+        MTProxy: true,
+        secret: auto.secret,
+      };
+      logger.info(
+        { proxyHost: auto.host, proxyPort: auto.port, country: auto.country, ping: auto.ping },
+        "Using auto-selected public MTProto proxy",
+      );
     }
   }
 
@@ -116,4 +131,89 @@ export async function startTelegramBot(): Promise<TelegramClient | null> {
   }, new CallbackQuery({}));
 
   return client;
+}
+
+interface MtprotoProxyEntry {
+  host: string;
+  port: number;
+  secret: string;
+  country?: string;
+  ping?: number;
+  uptime?: number;
+}
+
+/**
+ * Auto-discover a fast public MTProto proxy. Queries mtpro.xyz's directory,
+ * picks entries with high uptime + low ping, and returns the best one.
+ * Returns null on any failure — caller will then fall back to a direct
+ * connection to Telegram.
+ *
+ * Public proxies are NOT a security boundary: MTProto is end-to-end encrypted
+ * with the DC, so a proxy can only see traffic timings and drop the
+ * connection — it cannot decrypt or impersonate.
+ */
+async function pickFastPublicMtprotoProxy(): Promise<MtprotoProxyEntry | null> {
+  const directories = [
+    "https://mtpro.xyz/api/?type=mtproto",
+    "https://mtpro.xyz/api?type=mtproto",
+  ];
+  for (const url of directories) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 8000);
+      const res = await fetch(url, { signal: ctrl.signal });
+      clearTimeout(t);
+      if (!res.ok) continue;
+      const raw = (await res.json()) as unknown;
+      if (!Array.isArray(raw)) continue;
+      const entries: MtprotoProxyEntry[] = [];
+      for (const item of raw) {
+        if (!item || typeof item !== "object") continue;
+        const o = item as Record<string, unknown>;
+        const host = typeof o["host"] === "string" ? (o["host"] as string)
+          : typeof o["ip"] === "string" ? (o["ip"] as string) : null;
+        const port = Number(o["port"]);
+        const secret = typeof o["secret"] === "string" ? (o["secret"] as string) : null;
+        if (!host || !Number.isFinite(port) || port <= 0 || !secret) continue;
+        entries.push({
+          host,
+          port,
+          secret,
+          country: typeof o["country"] === "string" ? (o["country"] as string) : undefined,
+          ping: typeof o["ping"] === "number" ? (o["ping"] as number) : undefined,
+          uptime: typeof o["uptime"] === "number" ? (o["uptime"] as number) : undefined,
+        });
+      }
+      if (entries.length === 0) continue;
+      // Prefer high uptime, then low ping. Then prefer well-connected
+      // regions (NL/DE/SE/FR/US) which usually have the best Telegram peering.
+      const goodCountries = new Set(["NL", "DE", "SE", "FR", "US", "GB", "FI"]);
+      entries.sort((a, b) => {
+        const ua = a.uptime ?? 0;
+        const ub = b.uptime ?? 0;
+        if (ub !== ua) return ub - ua;
+        const ga = goodCountries.has(a.country ?? "") ? 1 : 0;
+        const gb = goodCountries.has(b.country ?? "") ? 1 : 0;
+        if (gb !== ga) return gb - ga;
+        const pa = a.ping ?? 9999;
+        const pb = b.ping ?? 9999;
+        return pa - pb;
+      });
+      const best = entries[0];
+      if (best) {
+        logger.info(
+          { candidates: entries.length, host: best.host, country: best.country, ping: best.ping, uptime: best.uptime },
+          "Selected public MTProto proxy",
+        );
+        return best;
+      }
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : err, url },
+        "Public MTProto proxy directory unreachable",
+      );
+    }
+  }
+  logger.warn("No public MTProto proxy available — using direct connection");
+  return null;
 }
