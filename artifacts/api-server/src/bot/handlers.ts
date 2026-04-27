@@ -20,17 +20,21 @@ import {
   type DownloadResult,
   type ProbeResult,
 } from "./download";
-import { generateThumbnail, probeVideo, probeVideoFromUrl } from "./videoMeta";
+import {
+  extractThumbnailFromUrl,
+  generateThumbnail,
+  probeVideo,
+  probeVideoFromUrl,
+} from "./videoMeta";
 import { extractDirectUrl, hasYtDlp } from "./extractor";
-import { computeSegmentSeconds, segmentVideoFromUrl } from "./ffmpegSegment";
 import { escapeHtml, formatProgress, throttle } from "./progress";
 import { JobController, isCancellation } from "./jobController";
 
-// Telegram caps a single bot upload at 2 GB. gramjs's MTProto upload is
-// flaky right at that boundary (it occasionally returns FILE_PARTS_INVALID
-// from upload.SaveBigFilePart) so we keep parts comfortably under it.
-// 1.5 GB leaves plenty of headroom for the 8000-part / 512KB-part quirks.
-const MAX_PART_BYTES = 1500 * 1024 * 1024;
+// Telegram caps a single bot upload at ~2 GB (FILE_PARTS_INVALID kicks in
+// past that). We only ever split when the file is bigger than this, and each
+// slice itself fits in the same limit. 1.95 GiB stays comfortably under the
+// server-side ceiling and the 8000-part / 512KB-chunk MTProto quirks.
+const MAX_PART_BYTES = 1950 * 1024 * 1024;
 // Hard ceiling — disk safety guard.
 const ABSOLUTE_MAX_BYTES = 16 * 1024 * 1024 * 1024;
 const URL_REGEX_GLOBAL = /(https?:\/\/[^\s<>"']+)/gi;
@@ -849,43 +853,14 @@ async function processUrl(
       return;
     }
 
-    // STREAMING PIPELINE — for files larger than one slice (1.5 GB), we must
-    // never let the whole file land on disk (the container has a write quota
-    // around 6 GB). Two strategies, picked by file type:
-    //
-    //  1) Video files → ffmpeg `-c copy -f segment` muxer, fed the URL.
-    //     Each output segment is a fully-indexed, independently-playable mp4
-    //     with its own moov atom and 0-based timeline (no more "4h slider on
-    //     a 1.5 GB part" bug). ffmpeg cuts at keyframes for clean splits.
-    //
-    //  2) Non-video files → byte-range streaming. ffmpeg can't help here;
-    //     we slice raw bytes via HTTP Range and the user re-joins with cat.
-    //
-    // Both peak at ~3 GB on disk thanks to a 1-slice look-ahead.
+    // STREAMING PIPELINE — for files larger than the Telegram per-upload cap
+    // (~2 GB) we slice on the fly so the whole file never lands on disk
+    // (the container has only ~6 GB of write quota). Each slice is fetched
+    // via HTTP Range, uploaded, deleted, then the next one starts.
+    // Peak disk = 2 slices (~4 GB) thanks to look-ahead.
     if (expectedSize > MAX_PART_BYTES) {
       const rangeOk = await supportsRange(url);
-      if (!rangeOk) {
-        logger.warn(
-          { url, expectedSize },
-          "server does not support Range — falling back to whole-file download (may exceed disk quota)",
-        );
-      } else {
-        // Probe whether ffmpeg sees this as a video. ffprobe pulls a few KB
-        // via Range to read the moov atom.
-        const videoMeta = await probeVideoFromUrl(url);
-        const looksLikeVideo =
-          videoMeta !== null && videoMeta.duration > 0 && videoMeta.width > 0;
-        if (looksLikeVideo) {
-          await streamVideoSegmentsAndUpload(client, peer, editStatus, {
-            url,
-            fileName,
-            totalSize: expectedSize,
-            duration: videoMeta.duration,
-            tempDir,
-            controller,
-          });
-          return;
-        }
+      if (rangeOk) {
         await streamDownloadAndUploadInParts(client, peer, editStatus, {
           url,
           fileName,
@@ -895,6 +870,10 @@ async function processUrl(
         });
         return;
       }
+      logger.warn(
+        { url, expectedSize },
+        "server does not support Range — falling back to whole-file download (may exceed disk quota)",
+      );
     }
 
     const downloadStartedAt = Date.now();
@@ -1106,7 +1085,7 @@ async function uploadSingle(
   }
 
   try {
-    await client.sendFile(peer, sendOpts as Parameters<typeof client.sendFile>[1]);
+    await client.sendFile(peer, sendOpts as unknown as Parameters<typeof client.sendFile>[1]);
   } catch (err) {
     if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
       controller.cancel();
@@ -1178,6 +1157,24 @@ async function uploadInParts(
   });
 
   const concurrency = Math.min(UPLOAD_PART_CONCURRENCY, partCount);
+
+  // Try to extract one thumbnail from the source so every part shows the
+  // same poster frame in Telegram. Skipped silently for non-video files.
+  let thumbPath: string | null = null;
+  try {
+    const v = await probeVideo(downloaded.filePath);
+    if (v && v.duration > 0 && v.width > 0) {
+      thumbPath = await generateThumbnail({
+        videoPath: downloaded.filePath,
+        duration: v.duration,
+        destDir: meta.tempDir,
+      });
+    }
+  } catch (err) {
+    logger.warn({ err }, "thumbnail extraction failed for sliced upload");
+    thumbPath = null;
+  }
+
   await editStatus(
     [
       `✅ <b>Download complete</b>`,
@@ -1186,6 +1183,7 @@ async function uploadInParts(
       `Avg: ${prettyBytes(meta.downloadSpeed)}/s in ${meta.downloadElapsed.toFixed(1)}s`,
       ``,
       `📦 Will upload as ${partCount} parts (≤ ${prettyBytes(MAX_PART_BYTES)} each)`,
+      thumbPath ? `🖼 Thumbnail attached to every part` : `(non-video — no thumbnail)`,
       `🧹 Each part is extracted, uploaded, then immediately deleted to save disk.`,
       `📤 Starting multi-part upload (${concurrency} part${concurrency > 1 ? "s" : ""} in parallel × ${UPLOAD_WORKERS} workers)...`,
     ].join("\n"),
@@ -1247,7 +1245,7 @@ async function uploadInParts(
 
       const customFile = new CustomFile(part.fileName, part.size, partPath);
       try {
-        await client.sendFile(peer, {
+        const sendOpts: Record<string, unknown> = {
           file: customFile,
           caption: `<code>${escapeHtml(part.fileName)}</code>\nPart ${part.index} / ${part.total} · ${prettyBytes(part.size)}`,
           parseMode: "html",
@@ -1265,7 +1263,9 @@ async function uploadInParts(
             if (slot) slot.transferred = transferred;
             progressThrottle.schedule();
           }) as never,
-        });
+        };
+        if (thumbPath) sendOpts.thumb = thumbPath;
+        await client.sendFile(peer, sendOpts as unknown as Parameters<typeof client.sendFile>[1]);
       } catch (err) {
         // Make sure a failed part doesn't leave a stale temp file behind.
         try { await fsp.unlink(partPath); } catch { /* ignore */ }
@@ -1302,6 +1302,9 @@ async function uploadInParts(
     await fsp.unlink(downloaded.filePath);
   } catch (err) {
     logger.warn({ err, filePath: downloaded.filePath }, "failed to unlink original");
+  }
+  if (thumbPath) {
+    try { await fsp.unlink(thumbPath); } catch { /* ignore */ }
   }
 
   const uploadElapsed = (Date.now() - uploadStartedAt) / 1000;
@@ -1374,6 +1377,38 @@ async function streamDownloadAndUploadInParts(
       `Each slice is downloaded → uploaded to Telegram → deleted before the`,
       `next one starts. The whole file never lands on disk, so size is only`,
       `limited by your network and Telegram's ${prettyBytes(ABSOLUTE_MAX_BYTES)} ceiling.`,
+      ``,
+      `🖼 Generating thumbnail from source...`,
+    ].join("\n"),
+  );
+
+  // Probe the URL once. If it's a video, grab a single frame via ffmpeg
+  // (HTTP Range — no full download needed) and reuse the same thumb on
+  // every part so they all show the same poster in Telegram.
+  let thumbPath: string | null = null;
+  try {
+    const meta = await probeVideoFromUrl(url);
+    if (meta && meta.duration > 0 && meta.width > 0) {
+      thumbPath = await extractThumbnailFromUrl({
+        url,
+        duration: meta.duration,
+        destDir: tempDir,
+      });
+      if (thumbPath) {
+        logger.info({ thumbPath }, "thumbnail ready for sliced parts");
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, "thumbnail extraction failed — continuing without");
+    thumbPath = null;
+  }
+
+  await editStatus(
+    [
+      `🔁 <b>Streaming pipeline</b>`,
+      `<code>${escapeHtml(fileName)}</code>`,
+      `Size: ${prettyBytes(totalSize)} → ${partCount} parts (≤ ${prettyBytes(MAX_PART_BYTES)} each)`,
+      thumbPath ? `🖼 Thumbnail attached to every part` : `(non-video — no thumbnail)`,
       ``,
       `📥 Fetching part 1/${partCount}...`,
     ].join("\n"),
@@ -1475,7 +1510,7 @@ async function streamDownloadAndUploadInParts(
 
     const customFile = new CustomFile(part.fileName, part.size, partPath);
     try {
-      await client.sendFile(peer, {
+      const sendOpts: Record<string, unknown> = {
         file: customFile,
         caption: `<code>${escapeHtml(part.fileName)}</code>\nPart ${part.index} / ${part.total} · ${prettyBytes(part.size)}`,
         parseMode: "html",
@@ -1491,7 +1526,9 @@ async function streamDownloadAndUploadInParts(
           uploadBytes = Math.round(progress * part.size);
           renderThrottle.schedule();
         }) as never,
-      });
+      };
+      if (thumbPath) sendOpts.thumb = thumbPath;
+      await client.sendFile(peer, sendOpts as unknown as Parameters<typeof client.sendFile>[1]);
     } catch (err) {
       try { await fsp.unlink(partPath); } catch { /* ignore */ }
       if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
@@ -1516,6 +1553,11 @@ async function streamDownloadAndUploadInParts(
 
   await renderThrottle.flush();
 
+  // Clean up the shared thumbnail now that all parts are uploaded.
+  if (thumbPath) {
+    try { await fsp.unlink(thumbPath); } catch { /* ignore */ }
+  }
+
   const elapsed = (Date.now() - overallStarted) / 1000;
   const avgRate = totalSize / Math.max(0.001, elapsed);
   await editStatus(
@@ -1527,184 +1569,6 @@ async function streamDownloadAndUploadInParts(
       `⏱ Total time: ${elapsed.toFixed(1)}s · avg ${prettyBytes(avgRate)}/s end-to-end`,
       ``,
       `💡 Re-join with: <code>cat ${escapeHtml(stem)}.part*</code>`,
-    ].join("\n"),
-  );
-}
-
-/**
- * Streaming pipeline for video sources >1.5 GB.
- *
- * Pipes the URL through ffmpeg's segment muxer with `-c copy`. Each output
- * file is a fully-indexed, self-contained mp4 — its timeline shows just the
- * segment's duration (e.g. 30 min) and its slider only spans the segment's
- * own playable bytes. This fixes the "1.57 GB part shows a 4 h timeline" bug
- * caused by raw byte-range slicing.
- *
- * Disk peak: 2 segments (~3 GB) — ffmpeg writes the next segment to disk
- * while we upload the current one to Telegram. ffmpeg is paused with
- * SIGSTOP if the upload falls behind, so disk never grows further.
- */
-async function streamVideoSegmentsAndUpload(
-  client: TelegramClient,
-  peer: Api.TypeInputPeer,
-  editStatus: (html: string) => Promise<void>,
-  opts: {
-    url: string;
-    fileName: string;
-    totalSize: number;
-    duration: number;
-    tempDir: string;
-    controller: JobController;
-  },
-): Promise<void> {
-  const { url, fileName, totalSize, duration, tempDir, controller } = opts;
-  const stem = path.basename(fileName, path.extname(fileName));
-  // Force .mp4 output regardless of source container — ffmpeg can copy most
-  // codec streams (h264/h265/aac/etc.) into mp4 without re-encoding.
-  const segmentExt = ".mp4";
-  // Optimistic estimate of segment count for the UI; ffmpeg may produce one
-  // more or one fewer depending on keyframe alignment.
-  const estimatedSegments = Math.max(
-    1,
-    Math.ceil(totalSize / (MAX_PART_BYTES * 0.85)),
-  );
-  const pad = String(Math.max(estimatedSegments, 99)).length;
-  // ffmpeg's %0Nd template — matches what segmentVideoFromUrl will produce.
-  const segmentPattern = `${stem}.part%0${pad}d${segmentExt}`;
-  const segmentSeconds = computeSegmentSeconds(totalSize, duration, MAX_PART_BYTES);
-
-  const fmtTime = (sec: number): string => {
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = Math.floor(sec % 60);
-    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
-    return `${m}m ${String(s).padStart(2, "0")}s`;
-  };
-
-  await editStatus(
-    [
-      `🎬 <b>Video streaming pipeline</b>`,
-      `<code>${escapeHtml(fileName)}</code>`,
-      `Size: ${prettyBytes(totalSize)} · Duration: ${fmtTime(duration)}`,
-      `Plan: ~${estimatedSegments} playable .mp4 segments of ~${fmtTime(segmentSeconds)} each`,
-      ``,
-      `Each segment is re-muxed with its own index so the timeline matches`,
-      `its real length. No re-encoding (lossless, fast).`,
-      ``,
-      `📥 Starting ffmpeg...`,
-    ].join("\n"),
-  );
-
-  const overallStarted = Date.now();
-  let totalUploaded = 0;
-  let segmentsDone = 0;
-  let consumedSec = 0;
-  let phase: "muxing" | "uploading" = "muxing";
-  let activeSegmentIndex = 0;
-  let activeSegmentName = "";
-  let activeSegmentSize = 0;
-  let activeUploadBytes = 0;
-
-  const renderThrottle = throttle<void>(async () => {
-    const elapsed = (Date.now() - overallStarted) / 1000;
-    const upRate = totalUploaded / Math.max(0.001, elapsed);
-    const muxPct = duration > 0 ? Math.min(100, (consumedSec / duration) * 100) : 0;
-    const lines = [
-      `🎬 <b>Streaming video — segment ${activeSegmentIndex || "?"}</b>`,
-      `<code>${escapeHtml(fileName)}</code>`,
-      ``,
-      `🎞 ffmpeg progress: ${fmtTime(consumedSec)} / ${fmtTime(duration)} (${muxPct.toFixed(1)}%)`,
-      `📤 Total uploaded: ${prettyBytes(totalUploaded)} · avg ${prettyBytes(upRate)}/s`,
-      `✅ Segments done: ${segmentsDone}`,
-      ``,
-    ];
-    if (phase === "uploading" && activeSegmentSize > 0) {
-      const pct = ((activeUploadBytes / activeSegmentSize) * 100).toFixed(1);
-      lines.push(
-        `⬆️ Uploading <code>${escapeHtml(activeSegmentName)}</code>: ${prettyBytes(activeUploadBytes)} / ${prettyBytes(activeSegmentSize)} (${pct}%)`,
-      );
-    } else if (phase === "muxing") {
-      lines.push(`⏳ Waiting for next segment to finalize...`);
-    }
-    await editStatus(lines.join("\n"));
-  }, PROGRESS_EDIT_INTERVAL_MS);
-
-  try {
-    await segmentVideoFromUrl({
-      url,
-      destDir: tempDir,
-      segmentPattern,
-      segmentSeconds,
-      totalDuration: duration,
-      controller,
-      maxBufferedSegments: 1, // peak disk = 2 segments
-      onProgress: (sec) => {
-        consumedSec = sec;
-        if (phase === "muxing") renderThrottle.schedule();
-      },
-      onSegment: async (seg) => {
-        controller.throwIfCancelled();
-        phase = "uploading";
-        activeSegmentIndex = seg.index;
-        activeSegmentName = seg.fileName;
-        activeSegmentSize = seg.size;
-        activeUploadBytes = 0;
-        renderThrottle.schedule();
-
-        const customFile = new CustomFile(seg.fileName, seg.size, seg.filePath);
-        try {
-          await client.sendFile(peer, {
-            file: customFile,
-            caption: `<code>${escapeHtml(seg.fileName)}</code>\nSegment ${seg.index} · ${prettyBytes(seg.size)}`,
-            parseMode: "html",
-            forceDocument: true,
-            attributes: [
-              new Api.DocumentAttributeFilename({ fileName: seg.fileName }),
-            ],
-            workers: UPLOAD_WORKERS,
-            progressCallback: ((progress: number) => {
-              if (controller.cancelled) {
-                throw new Error("__CANCELLED__");
-              }
-              activeUploadBytes = Math.round(progress * seg.size);
-              renderThrottle.schedule();
-            }) as never,
-          });
-        } catch (err) {
-          try { await fsp.unlink(seg.filePath); } catch { /* ignore */ }
-          if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
-            controller.cancel();
-            controller.throwIfCancelled();
-          }
-          throw err;
-        }
-
-        totalUploaded += seg.size;
-        segmentsDone += 1;
-        activeUploadBytes = 0;
-        try {
-          await fsp.unlink(seg.filePath);
-        } catch (err) {
-          logger.warn({ err, filePath: seg.filePath }, "failed to unlink uploaded segment");
-        }
-        phase = "muxing";
-        renderThrottle.schedule();
-      },
-    });
-  } finally {
-    await renderThrottle.flush();
-  }
-
-  const elapsed = (Date.now() - overallStarted) / 1000;
-  const avgRate = totalUploaded / Math.max(0.001, elapsed);
-  await editStatus(
-    [
-      `✅ <b>Done!</b>`,
-      `<code>${escapeHtml(fileName)}</code>`,
-      `Delivered as ${segmentsDone} playable .mp4 segments`,
-      `Each segment shows its own correct timeline & playbar.`,
-      ``,
-      `⏱ Total time: ${elapsed.toFixed(1)}s · avg ${prettyBytes(avgRate)}/s`,
     ].join("\n"),
   );
 }

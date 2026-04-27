@@ -162,6 +162,84 @@ export async function probeVideo(filePath: string): Promise<VideoMeta | null> {
 }
 
 /**
+ * Generates a JPEG thumbnail directly from a remote URL using ffmpeg's HTTP
+ * range support — no full download needed. Used for sliced video parts so
+ * each one shows the same poster frame in Telegram.
+ */
+export async function extractThumbnailFromUrl(opts: {
+  url: string;
+  duration: number;
+  destDir: string;
+}): Promise<string | null> {
+  const { url, duration, destDir } = opts;
+  const seek = duration > 2 ? Math.max(1, Math.floor(duration * 0.1)) : 0;
+  const thumbPath = path.join(destDir, `thumb-${randomUUID()}.jpg`);
+
+  const ok = await new Promise<boolean>((resolve) => {
+    const proc = spawn(
+      "ffmpeg",
+      [
+        "-y",
+        "-user_agent",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "-ss",
+        String(seek),
+        "-i",
+        url,
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale='min(320,iw)':-2",
+        "-q:v",
+        "5",
+        "-f",
+        "mjpeg",
+        thumbPath,
+      ],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    let stderr = "";
+    proc.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString();
+    });
+    // Cap at 30s — pulling a single frame should be quick.
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+    }, 30_000);
+    proc.once("error", () => { clearTimeout(timer); resolve(false); });
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        logger.info({ code, stderr: stderr.slice(-200) }, "URL thumb ffmpeg failed");
+        resolve(false);
+        return;
+      }
+      resolve(true);
+    });
+  });
+
+  if (!ok) {
+    try { await fsp.unlink(thumbPath); } catch { /* ignore */ }
+    return null;
+  }
+  try {
+    const stat = await fsp.stat(thumbPath);
+    if (stat.size > 200 * 1024) {
+      // Telegram caps thumbs at 200 KB. Re-encode lower if we overshot.
+      await new Promise<void>((resolve) => {
+        const proc = spawn("ffmpeg", ["-y", "-i", thumbPath, "-vf", "scale='min(320,iw)':-2", "-q:v", "10", thumbPath + ".small.jpg"], { stdio: "ignore" });
+        proc.once("error", () => resolve());
+        proc.once("exit", () => resolve());
+      });
+      try { await fsp.rename(thumbPath + ".small.jpg", thumbPath); } catch { /* ignore */ }
+    }
+  } catch {
+    return null;
+  }
+  return thumbPath;
+}
+
+/**
  * Generates a JPEG thumbnail at ~10% into the video, scaled to max 320px wide.
  * Returns the absolute path to the thumb on success, or null on failure.
  *

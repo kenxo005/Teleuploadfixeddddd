@@ -43,25 +43,24 @@ URL and sends the file back to the user.
 - Session is persisted to `.telegram-bot-session` (gitignored).
 - Files are downloaded into `os.tmpdir()` and removed after upload.
 
-### Streaming pipeline for big files (>1.5 GB)
+### Streaming pipeline for big files (>1.95 GB)
 
 The Replit container has a hard write quota around 6 GB, well below the 10+ GB
-files the user wants to forward. Two streaming modes avoid ever holding the
-whole file on disk:
+files the user wants to forward, and Telegram caps a single bot upload at
+~2 GB. Files at or below the cap are uploaded as a single document. Files
+above the cap go through `streamDownloadAndUploadInParts()`:
 
-1. **Video sources** → `bot/ffmpegSegment.ts` runs `ffmpeg -i URL -c copy -f
-   segment -segment_format mp4 -reset_timestamps 1`. Each output file is a
-   self-contained, fully-indexed `.mp4` whose timeline matches its real
-   duration (fixes the "1.5 GB part advertises 4 h timeline but only first
-   30 min plays" bug). No re-encoding, so it's effectively download-bound.
-   Detected via `probeVideoFromUrl()` (ffprobe over HTTP Range).
-2. **Non-video sources** → `streamDownloadAndUploadInParts()` slices the URL
-   with HTTP Range requests; the user re-joins parts with `cat`.
+- Each slice (≤ 1.95 GiB) is fetched via HTTP Range, uploaded to Telegram,
+  then deleted before the next one starts. With a 1-slice look-ahead the
+  next download runs in parallel with the current upload.
+- Peak disk usage stays around 4 GB regardless of source size, so 10+ GB
+  videos stream cleanly.
+- Re-join with `cat file.part*` on Linux/Mac or 7-Zip on Windows.
 
-Both share the same backpressure design: at most 1 segment is buffered ahead
-on disk while another is uploading to Telegram. ffmpeg is paused with
-`SIGSTOP` / `SIGCONT` to enforce this. Peak disk = ~3 GB regardless of the
-source file size.
+If the source is a video, a single thumbnail is extracted once (from the
+URL via ffmpeg HTTP Range, or from the downloaded file with ffprobe +
+ffmpeg) and attached to every uploaded part so each one shows the same
+poster frame in Telegram.
 
 ### Tunables (env vars)
 
